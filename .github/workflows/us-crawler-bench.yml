@@ -1,0 +1,133 @@
+name: US Crawler Bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Optional extra URL to crawl"
+        required: false
+        default: "https://news.ycombinator.com"
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Show runner and egress
+        run: |
+          echo "runner=$RUNNER_NAME"
+          uname -a
+          curl -sS --max-time 20 https://ipinfo.io/json | tee ip.json
+          echo
+      - name: Run network and mini-crawler benchmark
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          python3 - <<'PY'
+          import json, os, statistics, time, urllib.request, urllib.error
+          from datetime import datetime, timezone
+
+          targets = [
+              "https://www.google.com/",
+              "https://www.bing.com/",
+              "https://github.com/",
+              "https://www.tiktok.com/",
+              "https://www.xiaohongshu.com/",
+              "https://www.amazon.com/",
+              "https://news.ycombinator.com/",
+          ]
+          extra = os.environ.get("TARGET", "").strip()
+          if extra and extra not in targets:
+              targets.append(extra)
+
+          ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " \
+               "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+
+          def fetch(url, timeout=25):
+              req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"})
+              start = time.perf_counter()
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      data = r.read(200000)
+                      return {
+                          "ok": True,
+                          "status": r.status,
+                          "seconds": round(time.perf_counter() - start, 3),
+                          "bytes_sample": len(data),
+                          "final": r.geturl(),
+                      }
+              except Exception as e:
+                  return {
+                      "ok": False,
+                      "status": getattr(e, "code", None),
+                      "seconds": round(time.perf_counter() - start, 3),
+                      "error": f"{type(e).__name__}: {str(e)[:160]}",
+                  }
+
+          results = {}
+          for url in targets:
+              runs = [fetch(url) for _ in range(3)]
+              good = [x["seconds"] for x in runs if x["ok"]]
+              results[url] = {
+                  "runs": runs,
+                  "success": f"{len(good)}/3",
+                  "min_s": min(good) if good else None,
+                  "median_s": round(statistics.median(good), 3) if good else None,
+                  "max_s": max(good) if good else None,
+                  "jitter_s": round(max(good) - min(good), 3) if good else None,
+              }
+
+          speed = {"url": "https://speed.cloudflare.com/__down?bytes=10000000"}
+          start = time.perf_counter()
+          try:
+              req = urllib.request.Request(speed["url"], headers={"User-Agent": ua})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  data = r.read()
+                  secs = time.perf_counter() - start
+                  speed.update({
+                      "ok": True,
+                      "bytes": len(data),
+                      "seconds": round(secs, 3),
+                      "mbps": round((len(data) * 8 / 1_000_000) / secs, 2) if secs else None,
+                  })
+          except Exception as e:
+              speed.update({"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"})
+
+          # Simple mini-crawler: count title/link tags from the first target that returns HTML.
+          crawl = {}
+          for url in targets:
+              res = fetch(url)
+              if not res.get("ok"):
+                  continue
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": ua})
+                  with urllib.request.urlopen(req, timeout=25) as r:
+                      html = r.read(300000).decode("utf-8", "ignore")
+                  crawl[url] = {
+                      "title": (html.split("<title>", 1)[1].split("</title>", 1)[0].strip()[:120]
+                                if "<title>" in html else ""),
+                      "links": html.count("<a "),
+                      "bytes": len(html),
+                  }
+                  break
+              except Exception:
+                  continue
+
+          report = {
+              "generated_at": datetime.now(timezone.utc).isoformat(),
+              "runner": os.environ.get("RUNNER_NAME"),
+              "egress": json.load(open("ip.json")) if os.path.exists("ip.json") else {},
+              "targets": results,
+              "download": speed,
+              "mini_crawler": crawl,
+          }
+          print(json.dumps(report, ensure_ascii=False, indent=2))
+          with open("bench.json", "w", encoding="utf-8") as f:
+              json.dump(report, f, ensure_ascii=False, indent=2)
+          PY
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: us-crawler-bench
+          path: bench.json
+          if-no-files-found: error
