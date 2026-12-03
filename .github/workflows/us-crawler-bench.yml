@@ -10,6 +10,11 @@ on:
 
 jobs:
   bench:
+    name: bench-${{ matrix.sample }}
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -128,6 +133,6 @@ jobs:
       - name: Upload report
         uses: actions/upload-artifact@v4
         with:
-          name: us-crawler-bench
+          name: us-crawler-bench-${{ matrix.sample }}
           path: bench.json
           if-no-files-found: error
